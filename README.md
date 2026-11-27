@@ -1,8 +1,8 @@
 # Post-Training Lab
 
 A minimal, hackable implementation of the full LLM post-training pipeline:
-supervised fine-tuning (SFT), reinforcement learning with GRPO, on-policy
-distillation (OPD), evaluation, and inference. Each stage is a self-contained
+supervised fine-tuning (SFT), reinforcement learning with GRPO or Dr. GRPO,
+on-policy distillation (OPD), evaluation, and inference. Each stage is a self-contained
 script you can read top to bottom, understand completely, and bend to your own
 dataset or reward.
 
@@ -31,19 +31,20 @@ Apple M4 chip.
 | --------- | ------------------- | -------------- |
 | SFT | ✅ | ✅ |
 | GRPO | ✅ | ✅ |
+| Dr. GRPO | ✅ | ✅ |
 | OPD | ✅ | ✅ |
 
 ## Supported tasks
 
-Support below includes SFT, GRPO, OPD, and evaluation.
+Support below includes SFT, GRPO, Dr. GRPO, OPD, and evaluation.
 
 | Task | Dataset | MLX (Apple Silicon) | PyTorch (CUDA) |
 | ---- | ------- | ------------------- | -------------- |
 | Math reasoning (GSM8K) | `gsm8k` | ✅ | ✅ |
 | Tool calling (xLAM) | `xlam-tool-calling-mixed` | ✅ | ✅ |
 
-Select a task in MLX or CUDA SFT, GRPO, and OPD with `--dataset gsm8k` (default) or
-`--dataset xlam-tool-calling-mixed`.
+Select a task in MLX or CUDA SFT, GRPO, Dr. GRPO, and OPD with `--dataset gsm8k`
+(default) or `--dataset xlam-tool-calling-mixed`.
 
 For example, train tool calling with MLX:
 
@@ -52,6 +53,8 @@ uv run --extra mlx -m mlx_backend.sft_train \
   --dataset xlam-tool-calling-mixed --checkpoint-dir ./checkpoints/mlx/sft
 uv run --extra mlx -m mlx_backend.grpo_train \
   --dataset xlam-tool-calling-mixed --checkpoint-dir ./checkpoints/mlx/grpo
+uv run --extra mlx -m mlx_backend.dr_grpo_train \
+  --dataset xlam-tool-calling-mixed
 ```
 
 ## Tutorials
@@ -81,6 +84,7 @@ post-training-lab/
 ├── mlx_backend/             # Runnable Apple Silicon implementation
 │   ├── sft_train.py
 │   ├── grpo_train.py
+│   ├── dr_grpo_train.py
 │   ├── opd_train.py
 │   ├── generate_text.py
 │   ├── gsm8k_eval.py
@@ -88,6 +92,7 @@ post-training-lab/
 ├── cuda_backend/            # Runnable PyTorch implementation
 │   ├── sft_train.py         # Supervised fine-tuning with LoRA or full training
 │   ├── grpo_train.py
+│   ├── dr_grpo_train.py
 │   ├── opd_train.py
 │   ├── generate_text.py
 │   ├── gsm8k_eval.py
@@ -106,9 +111,11 @@ post-training-lab/
 
 Both backends keep `run_logs/` (arguments, terminal output, and TensorBoard
 events) beside step checkpoints under
-`<checkpoint-dir>/<algorithm>_<timestamp>/`. Both currently default to
-`checkpoints/cuda/<algorithm>/`; pass
-`--checkpoint-dir ./checkpoints/mlx/<algorithm>` to keep MLX outputs separate.
+`<checkpoint-dir>/<algorithm>_<timestamp>/`. CUDA trainers default to
+`checkpoints/cuda/<algorithm>/`. MLX Dr. GRPO defaults to
+`checkpoints/mlx/dr_grpo/`; the other MLX trainers retain CUDA output-path
+defaults, so pass `--checkpoint-dir ./checkpoints/mlx/<algorithm>` to keep their
+outputs separate.
 
 
 Generate text or evaluate a PyTorch/CUDA checkpoint on the GSM8K test split:
@@ -120,6 +127,14 @@ uv run --extra cuda -m cuda_backend.gsm8k_eval --model_path <checkpoint>
 
 Add `--load-adapter` when `<checkpoint>` is a PEFT adapter checkpoint. See the
 [CUDA backend documentation](cuda_backend/README.md) for complete examples.
+
+## Improvements
+
+- [ ] Save memory and computation when `--kl-coef 0` in GRPO and Dr. GRPO on
+  both backends. Currently, the frozen reference model is still loaded and its
+  log-probabilities are computed even when the KL penalty is disabled. Skip the
+  reference model and KL computation in that case, and adjust `train/kl`
+  logging. Keep the old-policy log-probabilities needed for the PPO ratio.
 
 ## Citation
 ```bibtex
