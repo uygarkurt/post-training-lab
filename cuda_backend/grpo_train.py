@@ -13,7 +13,7 @@ import torch
 from peft import LoraConfig, PeftConfig, PeftModel, TaskType, get_peft_model
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 from cuda_backend import gsm8k_eval, xlam_function_calling_eval
 from data_preparation import gsm8k, xlam_function_calling
@@ -60,6 +60,10 @@ def parse_args():
         "--train-mode", choices=("lora", "full"), default="lora",
         help="Train LoRA parameters only, or all parameters of a dense model",
     )
+    parser.add_argument(
+        "--qlora", action="store_true",
+        help="Load the frozen LoRA base in 4-bit NF4",
+    )
 
     parser.add_argument("--group-size", type=int, default=4, help="Number of rollouts per prompt (G)")
     parser.add_argument("--max-new-tok", type=int, default=256, help="Max tokens to generate per rollout")
@@ -84,6 +88,8 @@ def parse_args():
     parser.add_argument("--checkpoint-dir", type=str, default="./checkpoints/cuda/grpo", help="Base path for timestamped checkpoint directories")
 
     args = parser.parse_args()
+    if args.qlora and args.train_mode != "lora":
+        parser.error("--qlora requires --train-mode lora")
     if args.ppo_epochs < 1:
         parser.error("--ppo-epochs must be at least 1")
     if args.log_every < 1:
@@ -115,7 +121,23 @@ def load_policy_and_reference(args):
     parameterization and can be saved as a complete model.
     """
     print(f"Loading model {args.model} ...")
-    policy = AutoModelForCausalLM.from_pretrained(args.model, dtype="bfloat16").to("cuda")
+    if args.qlora:
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+        policy = AutoModelForCausalLM.from_pretrained(
+            args.model,
+            dtype="bfloat16",
+            device_map=torch.cuda.current_device(),
+            quantization_config=quantization_config,
+        )
+        # Keep unquantized weights in BF16 so activations and logits stay in BF16.
+        policy.requires_grad_(False)
+    else:
+        policy = AutoModelForCausalLM.from_pretrained(args.model, dtype="bfloat16").to("cuda")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
@@ -167,14 +189,18 @@ def load_policy_and_reference(args):
     reference.requires_grad_(False)
     reference.eval()
 
-    trainable_parameters = sum(
-        parameter.numel()
-        for parameter in policy.parameters()
-        if parameter.requires_grad
-    )
-    total_parameters = sum(parameter.numel() for parameter in policy.parameters())
+    if args.qlora:
+        trainable_parameters, total_parameters = policy.get_nb_trainable_parameters()
+    else:
+        trainable_parameters = sum(
+            parameter.numel()
+            for parameter in policy.parameters()
+            if parameter.requires_grad
+        )
+        total_parameters = sum(parameter.numel() for parameter in policy.parameters())
+    train_mode = "qlora" if args.qlora else args.train_mode
     print(
-        f"Training mode: {args.train_mode} | "
+        f"Training mode: {train_mode} | "
         f"{trainable_parameters:,} / {total_parameters:,} parameters trainable"
     )
 

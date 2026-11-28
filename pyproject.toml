@@ -24,6 +24,7 @@ mlx = [
 cuda = [
     "peft>=0.19.1",
     "transformers>=5.5.3",
+    "bitsandbytes>=0.50.2",
 ]
 
 [project.urls]

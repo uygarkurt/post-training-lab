@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from peft import LoraConfig, PeftConfig, PeftModel, TaskType, get_peft_model
 from torch.utils.tensorboard import SummaryWriter
 from tqdm import tqdm
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from transformers.optimization import get_cosine_with_min_lr_schedule_with_warmup
 
 from data_preparation import gsm8k, xlam_function_calling
@@ -54,6 +54,10 @@ def parse_args():
         "--train-mode", choices=("lora", "full"), default="lora",
         help="Train LoRA parameters only, or all parameters of a dense model",
     )
+    parser.add_argument(
+        "--qlora", action="store_true",
+        help="Load the frozen LoRA base in 4-bit NF4 (requires the qlora extra)",
+    )
 
     parser.add_argument("--batch-size", type=int, default=2, help="Per-step batch size")
     parser.add_argument(
@@ -79,6 +83,8 @@ def parse_args():
     parser.add_argument("--checkpoint-dir", type=str, default="./checkpoints/cuda/sft", help="Base path for timestamped checkpoint directories")
 
     args = parser.parse_args()
+    if args.qlora and args.train_mode != "lora":
+        parser.error("--qlora requires --train-mode lora")
     # The scheduler accepts some combinations that silently change its behavior.
     if args.num_iters < 1:
         parser.error("--num-iters must be at least 1")
@@ -105,7 +111,23 @@ def set_random_seed(seed):
 def load_model_and_tokenizer(args):
     """Load a dense model or trainable adapter using the CUDA training conventions."""
     print(f"Loading model {args.model} ...")
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype="bfloat16").to("cuda")
+    if args.qlora:
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            args.model,
+            dtype="bfloat16",
+            device_map=torch.cuda.current_device(),
+            quantization_config=quantization_config,
+        )
+        # Keep unquantized weights in BF16 so activations and logits stay in BF16.
+        model.requires_grad_(False)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(args.model, dtype="bfloat16").to("cuda")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
 
     if tokenizer.pad_token_id is None:
@@ -149,14 +171,18 @@ def load_model_and_tokenizer(args):
 
     model.config.use_cache = False
 
-    trainable_parameters = sum(
-        parameter.numel()
-        for parameter in model.parameters()
-        if parameter.requires_grad
-    )
-    total_parameters = sum(parameter.numel() for parameter in model.parameters())
+    if args.qlora:
+        trainable_parameters, total_parameters = model.get_nb_trainable_parameters()
+    else:
+        trainable_parameters = sum(
+            parameter.numel()
+            for parameter in model.parameters()
+            if parameter.requires_grad
+        )
+        total_parameters = sum(parameter.numel() for parameter in model.parameters())
+    train_mode = "qlora" if args.qlora else args.train_mode
     print(
-        f"Training mode: {args.train_mode} | "
+        f"Training mode: {train_mode} | "
         f"{trainable_parameters:,} / {total_parameters:,} parameters trainable"
     )
     return model, tokenizer
